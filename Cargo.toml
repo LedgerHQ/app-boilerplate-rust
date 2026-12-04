@@ -30,9 +30,6 @@ curve = ["secp256k1"]
 flags = "0"
 path = ["44'/1'"]
 name = "Rust Boilerplate"
-# Build with the built-in Rust triples instead of the custom target specs
-# (cargo ledger). Device code is selected with the `ledger_device` cfg.
-builtin_target = true
 nanosplus = { icon = "icons/crab_14x14.gif" }
 nanox = { icon = "icons/crab_14x14.gif" }
 stax = { icon = "icons/crab_32x32.gif" }
@@ -46,4 +43,4 @@ name = "Rust Testnet BP"
 name = "Rust Betanet BP"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ledger_device, values("apex_p", "stax", "flex", "nanos", "nanox", "nanosplus"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ledger_device, values("apex_p", "stax", "flex", "nanox", "nanosplus"))'] }

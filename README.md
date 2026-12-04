@@ -93,7 +93,7 @@ cargo ledger build nanox
 ```
 This command will build the app for the Nano X, but you can use any supported device (`nanox`, `nanosplus`, `stax`, `flex`, `apex_p`).
 
-> ℹ️ `.cargo/config.toml` sets `apex_p` as the default cargo target, so a bare `cargo ledger build` builds for Apex P. Always pass the device explicitly to be sure.
+`cargo ledger` builds with the built-in Rust triple of the device (`thumbv6m-none-eabi` for Nano X, `thumbv8m.main-none-eabi` for the other devices) and passes the device settings as compiler flags, including the `ledger_device` cfg that selects device-specific code (`#[cfg(ledger_device = "stax")]`). A plain `cargo build` does not get them: use `cargo ledger build|clippy|check <device>`, and `cargo ledger test <device>` for tests run in Speculos (cargo-ledger 1.18.0 or later).
 
 ### Testing
 #### Ragger functional tests

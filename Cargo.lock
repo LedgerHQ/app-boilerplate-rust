@@ -246,9 +246,9 @@ checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
 
 [[package]]
 name = "ledger_device_sdk"
-version = "1.47.1"
+version = "1.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e34bc6d708c5486861e04407364a62d81262f7386963c769ca82573c94a89fd"
+checksum = "a84abfdbc7ce4e7fa6b056afcb0962e2ce15b6f4333e8dc1371469ad8bd3e9cb"
 dependencies = [
  "const-zero",
  "include_gif",
@@ -262,9 +262,9 @@ dependencies = [
 
 [[package]]
 name = "ledger_secure_sdk_sys"
-version = "1.19.0"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c73100d179b936b6ab37105d9df63b6290eb4e4d70d838f151398bdadd8feec4"
+checksum = "a68cb6ca7d64f117b5b78546bf46e3735d62aa0d69b79480ff469ff02ba30857"
 dependencies = [
  "bindgen",
  "cc",

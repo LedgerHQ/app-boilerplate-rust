@@ -39,25 +39,24 @@ The wire protocol (commands, data formats, status words) is specified in `doc/AP
 
 ### Multi-chunk transactions
 
-SIGN_TX (`0x06`) and SIGN_TOKEN_TX (`0x07`) both decode to `Instruction::SignTx`, told apart by its `kind` (`TxKind::Native` / `TxKind::Token`). They share the chunked transmission tracked in `TxContext` (`src/handlers/sign_tx.rs`):
+SIGN_TX (`0x06`) and SIGN_TOKEN_TX (`0x07`) both decode to `Instruction::SignTx`, told apart by its `kind` (`TxKind::Native` / `TxKind::Token`). Their chunks are reassembled by `Chunks` in `handle_apdu` (`src/main.rs`), never in the handler:
 
-- `P1=0, P2=0x80` — chunk 0 carries the BIP32 path only and starts a new flow, discarding any previous one. Its INS sets the flow kind (`flow_kind`).
-- `P1=1..=3, P2=0x80` — intermediate chunks appended to `raw_tx`.
-- `P1=1..=3, P2=0x00` — final chunk; triggers parse (`serde_json_core::from_slice` into `NativeTx` or `TokenTx`, per the flow kind), asset resolution (`Tx::into_transfer`), UI review, and signing.
-- Chunks must be strictly consecutive after chunk 0 and sent with the INS of chunk 0; anything else returns `AppSW::BadState` (`0xB007`). The flow state (path, `raw_tx`, flow kind) is cleared after every final chunk, every PROVIDE_TOKEN_INFO, and every error, including errors of other commands and of APDU header decoding (`normal_main` clears it for any rejected command).
-- `MAX_TRANSACTION_LEN = 510` is enforced on the accumulator; exceeding it returns `AppSW::TxWrongLength`.
+- `P1=0` starts a new payload, the next chunks must have consecutive P1 and the same INS, else `AppSW::BadState` (`0xB007`). `P2=0x80` for all but the last chunk (`P2=0x00`).
+- `normal_main` drops the pending payload after the last chunk and after any other command or error.
+- The payload, BIP32 path then transaction, is at most `MAX_SIGN_TX_LEN` bytes, else `AppSW::TxWrongLength`.
+- On the last chunk, `handler_sign_tx` gets the whole payload: path parsing, transaction parsing (`serde_json_core::from_slice` into `NativeTx` or `TokenTx`, per the kind), asset resolution (`Tx::into_transfer`), UI review, and signing.
 - A native transaction's `coin` must be the native ticker (`NATIVE_TICKER` in `src/utils.rs`) in every mode. A token transaction names its token by a 32-byte address only; `token::lookup` (`src/token/`) gives its ticker and decimals from the descriptor slot first, then from the hardcoded list (`src/token/db.rs`, checked at compile time). Nothing in the transaction provides them.
 - An unsupported asset (other `coin`, unknown token) returns `AppSW::TxParsingFail` in normal mode and a `SwapError` (`0xC000`) in swap mode (`swap::unsupported_asset_error`).
 
-Hash = Keccak256 of `raw_tx`; signature = secp256k1 deterministic, returned as `[siglen][DER signature][parity]`.
+Hash = Keccak256 of the serialized transaction; signature = secp256k1 deterministic, returned as `[siglen][DER signature][parity]`.
 
 ### Signed token descriptors
 
 PROVIDE_TOKEN_INFO (`0x22`, P1 = P2 = 0) → `Instruction::ProvideTokenInfo` → `handlers/provide_token_info.rs`:
 
 - `token::parse_descriptor` (`src/token/dynamic.rs`) calls the SDK's `parse_dynamic_token_tlv` (TLV format + PKI signature with a COIN_META certificate, loaded by the host through CLA `0xB0` and handled by the SDK), then checks version 1, the coin type (`SLIP44_COIN_TYPE`, hardened or not), `DESCRIPTOR_APP_NAME` (per variant, `src/utils.rs`), the ticker and decimals (`TokenInfo::new`), the TUID (a `tlv_generic` table with only tag `0x10`, 32 bytes, required), and that the ticker names no other asset (`ticker_names_other_asset`: not `CRAB`, not a hardcoded ticker at another address, ignoring case). The SDK does not expose the structure type, so it is not checked.
-- The handler clears any pending flow and the slot (`TxContext::dynamic_token`) before parsing, so a rejected descriptor also empties the slot. Any failure returns `AppSW::InvalidDynamicToken` (`0xB00C`).
-- The slot holds one `DynamicToken` (fixed size, no heap). `clear_flow` does not touch it: it lasts until the app exits. Each swap session (`normal_main`) starts with it empty.
+- The handler clears the slot (`TxContext::dynamic_token`) before parsing, so a rejected descriptor also empties the slot. Any failure returns `AppSW::InvalidDynamicToken` (`0xB00C`).
+- The slot holds one `DynamicToken` (fixed size, no heap). It lasts until the app exits. Each swap session (`normal_main`) starts with it empty.
 - Parsing allocates (the SDK output holds `Vec`/`String`), so it only runs from the APDU loop: normal mode or swap's signing phase, never from `check_address` / `get_printable_amount`.
 
 ### Token swap

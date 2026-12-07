@@ -1,5 +1,4 @@
 import json
-import struct
 
 import pytest
 from application_client.boilerplate_command_sender import CLA, P1, P2, BoilerplateCommandSender, Errors, InsType
@@ -45,20 +44,11 @@ def test_wrong_p1p2(backend):
     assert e.value.status == Errors.SW_WRONG_P1P2
 
 
-# Ensure both signing instructions reject P1/P2 values outside the chunk protocol
+# Ensure both signing instructions reject an unknown P2
 @pytest.mark.parametrize("ins", [InsType.SIGN_TX, InsType.SIGN_TOKEN_TX])
-@pytest.mark.parametrize(
-    "p1, p2",
-    [
-        (P1.P1_START, P2.P2_LAST),
-        (P1.P1_MAX + 1, P2.P2_MORE),
-        (P1.P1_START + 1, P2.P2_MORE + 1),
-    ],
-    ids=["path_chunk_last", "chunk_beyond_max", "unknown_p2"],
-)
-def test_sign_wrong_p1p2(backend, ins, p1, p2):
+def test_sign_wrong_p1p2(backend, ins):
     with pytest.raises(ExceptionRAPDU) as e:
-        backend.exchange(cla=CLA, ins=ins, p1=p1, p2=p2, data=pack_derivation_path(BOL_PATH))
+        backend.exchange(cla=CLA, ins=ins, p1=P1.P1_START, p2=P2.P2_MORE + 1, data=pack_derivation_path(BOL_PATH))
     assert e.value.status == Errors.SW_WRONG_P1P2
 
 
@@ -139,24 +129,11 @@ def test_sign_tx_no_resume_after_error(backend):
     assert e.value.status == Errors.SW_BAD_STATE
 
 
-# A path chunk that fails to parse does not start a flow
-def test_sign_tx_no_flow_after_invalid_path(backend):
-    path_length = 5
-    truncated_path = struct.pack(">BI", path_length, 0x8000002C)
-    transaction = Transaction(nonce=1, coin="CRAB", value=777, to=DESTINATION, memo="memo").serialize()
-    with pytest.raises(ExceptionRAPDU) as e:
-        backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START, p2=P2.P2_MORE, data=truncated_path)
-    assert e.value.status == Errors.SW_WRONG_APDU_LENGTH
-    with pytest.raises(ExceptionRAPDU) as e:
-        backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START + 1, p2=P2.P2_LAST, data=transaction)
-    assert e.value.status == Errors.SW_BAD_STATE
-
-
 # Any rejected command ends a pending flow, whether rejected while decoding its header or by its handler
 @pytest.mark.parametrize(
     "ins, p1, p2, data, status",
     [
-        (InsType.SIGN_TX, P1.P1_START, P2.P2_LAST, pack_derivation_path(BOL_PATH), Errors.SW_WRONG_P1P2),
+        (InsType.SIGN_TX, P1.P1_START, P2.P2_MORE + 1, pack_derivation_path(BOL_PATH), Errors.SW_WRONG_P1P2),
         (InsType.GET_PUBLIC_KEY, P1.P1_START, P2.P2_LAST, pack_derivation_path("m/44'/60'/0'/0/0"), Errors.SW_INVALID_PATH),
     ],
     ids=["sign_tx_wrong_p1p2", "get_public_key_error"],
@@ -220,16 +197,12 @@ def test_sign_tx_empty_coin(backend):
     assert e.value.status == Errors.SW_TX_PARSING_FAIL
 
 
-# A path outside the scope of the app does not start a flow
+# A path outside the scope of the app is rejected
 def test_sign_tx_path_not_allowed(backend):
-    other_coin_path = "m/44'/60'/0'/0/0"
-    transaction = Transaction(nonce=1, coin="CRAB", value=777, to=DESTINATION, memo="memo").serialize()
+    client = BoilerplateCommandSender(backend)
     with pytest.raises(ExceptionRAPDU) as e:
-        backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START, p2=P2.P2_MORE, data=pack_derivation_path(other_coin_path))
+        client.sign_tx_sync(path="m/44'/60'/0'/0/0", transaction=NATIVE_TRANSACTION)
     assert e.value.status == Errors.SW_INVALID_PATH
-    with pytest.raises(ExceptionRAPDU) as e:
-        backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START + 1, p2=P2.P2_LAST, data=transaction)
-    assert e.value.status == Errors.SW_BAD_STATE
 
 
 # JSON escape sequences are rejected, as they would be displayed undecoded while consumers decode them
@@ -309,30 +282,17 @@ def test_sign_token_tx_undisplayable_memo(backend, raw_text):
     assert e.value.status == Errors.SW_TX_PARSING_FAIL
 
 
-# The accumulated transaction is limited to MAX_TRANSACTION_LEN bytes
-def test_sign_tx_max_length(backend):
-    max_transaction_len = 510
-    chunk_len = 255
-    filler = b"A"
-    backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START, p2=P2.P2_MORE, data=pack_derivation_path(BOL_PATH))
-    backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START + 1, p2=P2.P2_MORE, data=filler * chunk_len)
-    # Reaching the limit is accepted: the content is only rejected once parsed
+# The path and the transaction are at most 551 bytes together
+@pytest.mark.parametrize("extra, status", [(0, Errors.SW_TX_PARSING_FAIL), (1, Errors.SW_WRONG_TX_LENGTH)])
+def test_sign_tx_max_length(backend, extra, status):
+    path = pack_derivation_path(BOL_PATH)
+    transaction = b"A" * (1 + 4 * 10 + 510 - len(path) + extra)
+    chunks = [path, transaction[:255], transaction[255:510], transaction[510:]]
+    for p1, chunk in enumerate(chunks[:-1]):
+        backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=p1, p2=P2.P2_MORE, data=chunk)
     with pytest.raises(ExceptionRAPDU) as e:
-        backend.exchange(
-            cla=CLA,
-            ins=InsType.SIGN_TX,
-            p1=P1.P1_START + 2,
-            p2=P2.P2_LAST,
-            data=filler * (max_transaction_len - chunk_len),
-        )
-    assert e.value.status == Errors.SW_TX_PARSING_FAIL
-
-    backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START, p2=P2.P2_MORE, data=pack_derivation_path(BOL_PATH))
-    backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START + 1, p2=P2.P2_MORE, data=filler * chunk_len)
-    backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START + 2, p2=P2.P2_MORE, data=filler * chunk_len)
-    with pytest.raises(ExceptionRAPDU) as e:
-        backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=P1.P1_START + 3, p2=P2.P2_LAST, data=filler)
-    assert e.value.status == Errors.SW_WRONG_TX_LENGTH
+        backend.exchange(cla=CLA, ins=InsType.SIGN_TX, p1=len(chunks) - 1, p2=P2.P2_LAST, data=chunks[-1])
+    assert e.value.status == status
 
 
 # The value is an unsigned 64-bit integer

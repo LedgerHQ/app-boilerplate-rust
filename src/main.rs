@@ -50,6 +50,7 @@ ledger_device_sdk::set_panic!(ledger_device_sdk::exiting_panic);
 
 // Required for using String, Vec, format!...
 extern crate alloc;
+use alloc::vec::Vec;
 
 use ledger_device_sdk::nbgl::{NbglReviewStatus, StatusType};
 
@@ -67,9 +68,9 @@ const P2_SIGN_TX_LAST: u8 = 0x00;
 // P2 for more APDU to receive.
 const P2_SIGN_TX_MORE: u8 = 0x80;
 // P1 for first APDU number.
-pub const P1_SIGN_TX_START: u8 = 0x00;
-// P1 for maximum APDU number.
-const P1_SIGN_TX_MAX: u8 = 0x03;
+const P1_SIGN_TX_START: u8 = 0x00;
+// Derivation path then transaction.
+const MAX_SIGN_TX_LEN: usize = 1 + 4 * utils::MAX_PATH_LEN + 510;
 
 // Application status words.
 #[repr(u16)]
@@ -146,13 +147,28 @@ pub enum Instruction {
     ProvideTokenInfo,
 }
 
-/// Whether P1 and P2 designate a chunk of a SIGN_TX or SIGN_TOKEN_TX flow.
-fn is_sign_tx_chunk(p1: u8, p2: u8) -> bool {
-    matches!(
-        (p1, p2),
-        (P1_SIGN_TX_START, P2_SIGN_TX_MORE)
-            | (1..=P1_SIGN_TX_MAX, P2_SIGN_TX_LAST | P2_SIGN_TX_MORE)
-    )
+/// SIGN_TX and SIGN_TOKEN_TX data reassembled from its chunks.
+#[derive(Default)]
+struct Chunks {
+    data: Vec<u8>,
+    /// Kind and P1 of the expected chunk.
+    next: Option<(TxKind, u8)>,
+}
+
+impl Chunks {
+    fn push(&mut self, kind: TxKind, p1: u8, data: &[u8]) -> Result<(), AppSW> {
+        if p1 == P1_SIGN_TX_START {
+            self.data.clear();
+        } else if self.next != Some((kind, p1)) {
+            return Err(AppSW::BadState);
+        }
+        if self.data.len() + data.len() > MAX_SIGN_TX_LEN {
+            return Err(AppSW::TxWrongLength);
+        }
+        self.data.extend_from_slice(data);
+        self.next = Some((kind, p1.wrapping_add(1)));
+        Ok(())
+    }
 }
 
 impl TryFrom<ApduHeader> for Instruction {
@@ -176,16 +192,20 @@ impl TryFrom<ApduHeader> for Instruction {
             (INS_GET_PUBKEY, 0 | 1, 0) => Ok(Instruction::GetPubkey {
                 display: value.p1 != 0,
             }),
-            (INS_SIGN_TX, p1, p2) if is_sign_tx_chunk(p1, p2) => Ok(Instruction::SignTx {
-                kind: TxKind::Native,
-                chunk: p1,
-                more: p2 == P2_SIGN_TX_MORE,
-            }),
-            (INS_SIGN_TOKEN_TX, p1, p2) if is_sign_tx_chunk(p1, p2) => Ok(Instruction::SignTx {
-                kind: TxKind::Token,
-                chunk: p1,
-                more: p2 == P2_SIGN_TX_MORE,
-            }),
+            (INS_SIGN_TX, p1, p2 @ (P2_SIGN_TX_LAST | P2_SIGN_TX_MORE)) => {
+                Ok(Instruction::SignTx {
+                    kind: TxKind::Native,
+                    chunk: p1,
+                    more: p2 == P2_SIGN_TX_MORE,
+                })
+            }
+            (INS_SIGN_TOKEN_TX, p1, p2 @ (P2_SIGN_TX_LAST | P2_SIGN_TX_MORE)) => {
+                Ok(Instruction::SignTx {
+                    kind: TxKind::Token,
+                    chunk: p1,
+                    more: p2 == P2_SIGN_TX_MORE,
+                })
+            }
             (INS_PROVIDE_TOKEN_INFO, 0, 0) => Ok(Instruction::ProvideTokenInfo),
             (INS_GET_VERSION..=INS_SIGN_TOKEN_TX | INS_PROVIDE_TOKEN_INFO, _, _) => {
                 Err(AppSW::WrongP1P2)
@@ -208,7 +228,7 @@ fn show_status_and_home_if_needed(
         (Instruction::GetPubkey { display: true }, AppSW::Deny | AppSW::Ok) => {
             (true, StatusType::Address)
         }
-        (Instruction::SignTx { .. }, AppSW::Deny | AppSW::Ok) if tx_ctx.finished() => {
+        (Instruction::SignTx { more: false, .. }, AppSW::Deny | AppSW::Ok) if tx_ctx.finished() => {
             (true, StatusType::Transaction)
         }
         (_, _) => (false, StatusType::Transaction),
@@ -268,24 +288,22 @@ pub fn normal_main(swap_params: Option<&CreateTxParams>) -> bool {
         tx_ctx.home.show_and_return();
     }
 
+    let mut chunks = Chunks::default();
     loop {
         let command = comm.next_command();
         let decoded = command.decode::<Instruction>();
-        // Any rejected command ends a pending SIGN_TX or SIGN_TOKEN_TX flow, so that no later
-        // chunk can be signed with the path or data sent before the error.
         let Ok(ins) = decoded else {
-            tx_ctx.clear_flow();
+            chunks = Chunks::default();
             let _ = comm.send(&[], decoded.unwrap_err());
             continue;
         };
 
-        let _status = match handle_apdu(command, &ins, &mut tx_ctx) {
+        let _status = match handle_apdu(command, &ins, &mut tx_ctx, &mut chunks) {
             Ok(reply) => {
                 let _ = reply.send(AppSW::Ok);
                 AppSW::Ok
             }
             Err(error) => {
-                tx_ctx.clear_flow();
                 let sw = error.status();
                 let mut response = comm.begin_response();
                 if let AppError::Swap(swap_error) = &error {
@@ -296,6 +314,10 @@ pub fn normal_main(swap_params: Option<&CreateTxParams>) -> bool {
                 sw
             }
         };
+        // Only a chunk followed by more keeps the pending data
+        if !matches!(ins, Instruction::SignTx { more: true, .. }) || _status != AppSW::Ok {
+            chunks = Chunks::default();
+        }
         show_status_and_home_if_needed(comm, &ins, &mut tx_ctx, &_status);
 
         // In swap mode, exit after transaction is finished (signed or rejected)
@@ -309,6 +331,7 @@ fn handle_apdu<'a>(
     command: Command<'a>,
     ins: &Instruction,
     ctx: &mut TxContext,
+    chunks: &mut Chunks,
 ) -> Result<io::CommandResponse<'a>, AppError> {
     match ins {
         Instruction::GetAppName => {
@@ -319,7 +342,11 @@ fn handle_apdu<'a>(
         Instruction::GetVersion => Ok(handler_get_version(command)?),
         Instruction::GetPubkey { display } => Ok(handler_get_public_key(command, *display)?),
         Instruction::SignTx { kind, chunk, more } => {
-            handler_sign_tx(command, *chunk, *more, *kind, ctx)
+            chunks.push(*kind, *chunk, command.get_data())?;
+            if *more {
+                return Ok(command.into_response());
+            }
+            handler_sign_tx(command, &chunks.data, *kind, ctx)
         }
         Instruction::ProvideTokenInfo => Ok(handler_provide_token_info(command, ctx)?),
     }

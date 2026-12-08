@@ -43,7 +43,6 @@ pub fn handler_provide_token_info<'a>(
     ctx: &mut TxContext,
 ) -> Result<CommandResponse<'a>, AppSW> {
     log::debug!("=> handler_provide_token_info");
-    ctx.clear_flow();
     ctx.set_dynamic_token(None);
 
     let token = parse_descriptor(command.get_data()).map_err(|error| {

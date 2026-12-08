@@ -17,8 +17,7 @@
 use crate::app_ui::sign::ui_display_tx;
 use crate::token::{self, DynamicToken, TokenInfo, TOKEN_ADDRESS_LEN};
 use crate::utils::{Bip32Path, NATIVE_TICKER};
-use crate::{AppError, AppSW, P1_SIGN_TX_START};
-use alloc::vec::Vec;
+use crate::{AppError, AppSW};
 use ledger_device_sdk::ecc::{Secp256k1, SeedDerive};
 use ledger_device_sdk::hash::{sha3::Keccak256, HashInit};
 use ledger_device_sdk::io::{Command, CommandResponse};
@@ -27,8 +26,6 @@ use ledger_device_sdk::nbgl::NbglHomeAndSettings;
 
 use serde::Deserialize;
 use serde_json_core::from_slice;
-
-const MAX_TRANSACTION_LEN: usize = 510;
 
 use ledger_device_sdk::libcall::swap::CreateTxParams;
 
@@ -114,14 +111,8 @@ impl<'a> Tx<'a> {
     }
 }
 
-/// Transaction context holding state between APDU chunks.
+/// Transaction context holding state between APDUs.
 pub struct TxContext<'a> {
-    raw_tx: Vec<u8>,
-    path: Bip32Path,
-    /// Chunk number expected next, `None` when no flow was started by a path chunk.
-    next_chunk: Option<u8>,
-    /// Kind of the pending flow, `None` when no flow was started by a path chunk.
-    flow_kind: Option<TxKind>,
     review_finished: bool,
     /// Token of the last accepted descriptor. It outlives signing flows, until the app exits or
     /// another PROVIDE_TOKEN_INFO is received.
@@ -137,10 +128,6 @@ impl<'a> TxContext<'a> {
     // Constructor
     pub fn new() -> TxContext<'a> {
         TxContext {
-            raw_tx: Vec::new(),
-            path: Default::default(),
-            next_chunk: None,
-            flow_kind: None,
             review_finished: false,
             dynamic_token: None,
             home: Default::default(),
@@ -150,10 +137,6 @@ impl<'a> TxContext<'a> {
 
     pub fn new_with_swap(params: &'a CreateTxParams) -> TxContext<'a> {
         TxContext {
-            raw_tx: Vec::new(),
-            path: Default::default(),
-            next_chunk: None,
-            flow_kind: None,
             review_finished: false,
             dynamic_token: None,
             home: Default::default(),
@@ -166,17 +149,6 @@ impl<'a> TxContext<'a> {
     pub fn finished(&self) -> bool {
         self.review_finished
     }
-    /// Drops the transaction flow state so that no later chunk can reuse it.
-    ///
-    /// `review_finished` is kept: the main loop reads it after the handler returns. The token
-    /// descriptor slot is kept too, as it outlives flows.
-    pub fn clear_flow(&mut self) {
-        self.raw_tx.clear();
-        self.path = Default::default();
-        self.next_chunk = None;
-        self.flow_kind = None;
-    }
-
     /// Replaces the token of the descriptor slot, `None` emptying it.
     pub fn set_dynamic_token(&mut self, token: Option<DynamicToken>) {
         self.dynamic_token = token;
@@ -185,12 +157,7 @@ impl<'a> TxContext<'a> {
 
 /// Handler for the SIGN_TX and SIGN_TOKEN_TX APDUs.
 ///
-/// Receives transaction chunks, parses them, and signs the transaction.
-///
-/// A flow starts with the path chunk (`P1=0`) and continues with strictly consecutive chunk
-/// numbers, all sent with the instruction of that path chunk. Any other sequence is rejected with
-/// [`AppSW::BadState`], and the flow state is cleared after every final chunk and every error so
-/// that no stale path or data can be signed.
+/// `payload` is the derivation path then the serialized transaction, reassembled from all chunks.
 ///
 /// # Swap Mode
 ///
@@ -202,66 +169,21 @@ impl<'a> TxContext<'a> {
 ///    [`AppSW::SwapFail`].
 pub fn handler_sign_tx<'a>(
     command: Command<'a>,
-    chunk: u8,
-    more: bool,
+    payload: &[u8],
     kind: TxKind,
     ctx: &mut TxContext,
 ) -> Result<CommandResponse<'a>, AppError> {
     log::debug!("=> handler_sign_tx");
-    if chunk == P1_SIGN_TX_START {
-        return start_flow(command, kind, ctx);
-    }
-
-    if ctx.next_chunk != Some(chunk) || ctx.flow_kind != Some(kind) {
-        log::error!("Unexpected chunk, or INS other than the one of chunk 0");
-        ctx.clear_flow();
-        return Err(AppSW::BadState.into());
-    }
-
-    let result = continue_flow(command, more, kind, ctx);
-    if result.is_err() || !more {
-        ctx.clear_flow();
-    } else {
-        ctx.next_chunk = chunk.checked_add(1);
-    }
-    result
-}
-
-/// Starts a new flow from the chunk carrying the BIP32 path, discarding any previous one.
-fn start_flow<'a>(
-    command: Command<'a>,
-    kind: TxKind,
-    ctx: &mut TxContext,
-) -> Result<CommandResponse<'a>, AppError> {
-    log::debug!("Chunk 0: Path parsing");
-    ctx.clear_flow();
     ctx.review_finished = false;
-    ctx.path = command.get_data().try_into()?;
-    ctx.next_chunk = Some(P1_SIGN_TX_START + 1);
-    ctx.flow_kind = Some(kind);
-    Ok(command.into_response())
-}
-
-/// Appends a transaction chunk and, on the last one, parses, reviews and signs the transaction.
-fn continue_flow<'a>(
-    command: Command<'a>,
-    more: bool,
-    kind: TxKind,
-    ctx: &mut TxContext,
-) -> Result<CommandResponse<'a>, AppError> {
-    let data = command.get_data();
-    if ctx.raw_tx.len() + data.len() > MAX_TRANSACTION_LEN {
-        return Err(AppSW::TxWrongLength.into());
-    }
-    ctx.raw_tx.extend(data);
-
-    if more {
-        return Ok(command.into_response());
-    }
+    let path_len = 1 + 4 * usize::from(*payload.first().ok_or(AppSW::WrongApduLength)?);
+    let (path, raw_tx) = payload
+        .split_at_checked(path_len)
+        .ok_or(AppSW::WrongApduLength)?;
+    let path: Bip32Path = path.try_into()?;
 
     // --8<-- [start:ui_bypass]
     log::debug!("Last chunk received, parsing tx");
-    let tx = match parse_tx(&ctx.raw_tx, kind) {
+    let tx = match parse_tx(raw_tx, kind) {
         Ok(tx) => tx,
         Err(_) if ctx.swap_params.is_some() => {
             ctx.review_finished = true;
@@ -284,7 +206,7 @@ fn continue_flow<'a>(
             Err(AppError::Swap(error))
         } else {
             log::debug!("Swap validation success, bypassing UI");
-            compute_signature_and_append(command.into_response(), ctx)
+            compute_signature_and_append(command.into_response(), raw_tx, &path)
         }
         // --8<-- [end:SwapError_usage]
     } else {
@@ -294,10 +216,10 @@ fn continue_flow<'a>(
         };
         log::debug!("Normal mode, showing UI");
         let comm = command.into_comm();
-        let approved = ui_display_tx(comm, &transfer, &ctx.path)?;
+        let approved = ui_display_tx(comm, &transfer, &path)?;
         ctx.review_finished = true;
         if approved {
-            compute_signature_and_append(comm.begin_response(), ctx)
+            compute_signature_and_append(comm.begin_response(), raw_tx, &path)
         } else {
             Err(AppSW::Deny.into())
         }
@@ -305,7 +227,7 @@ fn continue_flow<'a>(
     // --8<-- [end:ui_bypass]
 }
 
-/// Parses the accumulated transaction in the format of `kind`, requiring that every text field
+/// Parses the transaction in the format of `kind`, requiring that every text field
 /// can be displayed.
 fn parse_tx(raw_tx: &[u8], kind: TxKind) -> Result<Tx<'_>, AppSW> {
     let tx = match kind {
@@ -345,17 +267,18 @@ fn is_displayable(text: &str) -> bool {
 
 fn compute_signature_and_append<'a>(
     mut response: CommandResponse<'a>,
-    ctx: &mut TxContext,
+    raw_tx: &[u8],
+    path: &Bip32Path,
 ) -> Result<CommandResponse<'a>, AppError> {
     log::debug!("Signing transaction");
     let mut keccak256 = Keccak256::new();
     let mut message_hash: [u8; 32] = [0u8; 32];
 
     keccak256
-        .hash(&ctx.raw_tx, &mut message_hash)
+        .hash(raw_tx, &mut message_hash)
         .map_err(|_| AppSW::TxHashFail)?;
 
-    let (sig, siglen, parity) = Secp256k1::derive_from_path(ctx.path.as_ref())
+    let (sig, siglen, parity) = Secp256k1::derive_from_path(path.as_ref())
         .deterministic_sign(&message_hash)
         .map_err(|_| AppSW::TxSignFail)?;
 

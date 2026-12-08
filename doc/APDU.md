@@ -8,8 +8,8 @@ any other class is rejected with `0x6E00`.
 | `0x03` | [GET_VERSION](#get_version)        | `0x00`                      | `0x00`                    |
 | `0x04` | [GET_APP_NAME](#get_app_name)      | `0x00`                      | `0x00`                    |
 | `0x05` | [GET_PUBLIC_KEY](#get_public_key)  | `0x00` silent, `0x01` display | `0x00`                  |
-| `0x06` | [SIGN_TX](#sign_tx)                | chunk index `0x00`..`0x03`  | `0x80` more, `0x00` last  |
-| `0x07` | [SIGN_TOKEN_TX](#sign_token_tx)    | chunk index `0x00`..`0x03`  | `0x80` more, `0x00` last  |
+| `0x06` | [SIGN_TX](#sign_tx)                | chunk index                 | `0x80` more, `0x00` last  |
+| `0x07` | [SIGN_TOKEN_TX](#sign_token_tx)    | chunk index                 | `0x80` more, `0x00` last  |
 | `0x22` | [PROVIDE_TOKEN_INFO](#provide_token_info) | `0x00`               | `0x00`                    |
 
 Any other P1/P2 combination returns `0x6A86`, any other INS returns `0x6D00`.
@@ -59,19 +59,13 @@ The address is the last 20 bytes of the Keccak-256 hash of the public key withou
 
 ## SIGN_TX
 
-The transaction is sent in several chunks, P1 being the chunk index:
+The data is a [derivation path](#derivation-paths) followed by the serialized transaction, at most
+551 bytes together, beyond which `0xB004` is returned. It is split at any byte into chunks, P1 being
+the chunk index, from `0x00`, and P2 `0x80` for all but the last chunk, sent with `P2 = 0x00`.
 
-1. Chunk `0x00`, with `P2 = 0x80`: a [derivation path](#derivation-paths). It starts a new flow and
-   discards any previous one.
-2. Chunks `0x01` to `0x03`: consecutive parts of the serialized transaction, `P2 = 0x80` for all
-   but the last one, sent with `P2 = 0x00`.
-
-Chunks must be strictly consecutive after chunk `0x00` and sent with the INS of chunk `0x00`; any
-other sequence returns `0xB007`. The flow is cleared after the last chunk, after any command answered
-with an error, whatever its INS, and after any [PROVIDE_TOKEN_INFO](#provide_token_info), so a new
-flow must start with chunk `0x00`. APDUs with a wrong class or a malformed header are
-rejected before reaching the application and leave the flow untouched. The serialized transaction
-is at most 510 bytes, beyond which `0xB004` is returned.
+Chunk `0x00` starts a new flow. The next chunks must be consecutive and sent with the same INS,
+otherwise `0xB007` is returned. Any other command or error ends the flow. APDUs with a wrong class
+or a malformed header are rejected before reaching the application and leave the flow untouched.
 
 ### Transaction format
 
@@ -223,7 +217,7 @@ Exchange starts the app, before the SIGN_TOKEN_TX.
 | `0x6F00`    | CommError            | Response could not be built                               |
 | `0xB001`    | TxDisplayFail        | Transaction could not be displayed                        |
 | `0xB002`    | AddrDisplayFail      | Address could not be displayed                            |
-| `0xB004`    | TxWrongLength        | Transaction longer than 510 bytes                         |
+| `0xB004`    | TxWrongLength        | Path and transaction longer than 551 bytes                |
 | `0xB005`    | TxParsingFail        | Transaction malformed or not supported                    |
 | `0xB006`    | TxHashFail           | Transaction hashing failed                                |
 | `0xB007`    | BadState             | SIGN_TX or SIGN_TOKEN_TX chunk out of sequence            |
